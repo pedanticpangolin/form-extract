@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from .. import limits
+from ..limits import IngestRefused
 from ..model import BBox, Element
 
 
@@ -24,9 +25,61 @@ def _fitz():
     return fitz
 
 
-def probe_text_layer(path: str | Path) -> bool:
+def open_pdf(path: str | Path):
+    """Open `path` as a PDF and nothing else: MuPDF would also parse HTML, SVG
+    and other formats that carry a ``.pdf`` name."""
     fitz = _fitz()
-    with fitz.open(str(path)) as doc:
+    refused = "document refused: the file is not a PDF"
+    with open(path, "rb") as fh:
+        head = fh.read(1024)
+    # An empty file is left to MuPDF, which says that it is empty.
+    if head and b"%PDF-" not in head:
+        raise IngestRefused(refused)
+    try:
+        str(path).encode("utf-8")
+    except UnicodeEncodeError:  # MuPDF cannot take such a name
+        doc = fitz.open(stream=Path(path).read_bytes(), filetype="pdf")
+    else:
+        doc = fitz.open(str(path))
+    if not doc.is_pdf:
+        doc.close()
+        raise IngestRefused(refused)
+    return doc
+
+
+def _numbers(pages: list[int]) -> str:
+    shown = ", ".join(str(p) for p in pages[:20])
+    return shown + (f" and {len(pages) - 20} more" if len(pages) > 20 else "")
+
+
+def pdf_gaps(path: str | Path) -> list[str]:
+    """What `ingest_pdf_text` cannot carry: images, pages with no text layer,
+    and damage that MuPDF recovered from."""
+    fitz = _fitz()
+    unread, images = [], []
+    with open_pdf(path) as doc:
+        for number, page in enumerate(doc, 1):
+            has_image = bool(page.get_image_info())
+            if page.get_text("words"):
+                if has_image:
+                    images.append(number)
+            elif has_image or page.get_drawings():
+                unread.append(number)
+        repaired = doc.is_repaired
+    gaps = []
+    if unread:
+        gaps.append(f"pages with no text layer were not read: {_numbers(unread)}")
+    if images:
+        gaps.append(f"images were not read on pages: {_numbers(images)}")
+    if repaired:
+        gaps.append("the PDF is damaged and was repaired on opening; content may be missing")
+    elif "error:" in fitz.TOOLS.mupdf_warnings(reset=False).lower():
+        gaps.append("the PDF parser reported errors; content may be missing")
+    return gaps
+
+
+def probe_text_layer(path: str | Path) -> bool:
+    with open_pdf(path) as doc:
         for page in doc:
             if page.get_text("words"):
                 return True
@@ -104,10 +157,9 @@ def _apply_buttons(doc, page, page_index: int, elements: list[Element]) -> list[
 
 
 def ingest_pdf_text(path: str | Path) -> tuple[list[Element], int]:
-    fitz = _fitz()
     elements: list[Element] = []
     text_chars = 0
-    with fitz.open(str(path)) as doc:
+    with open_pdf(path) as doc:
         for page_index, page in enumerate(doc):
             styles = _span_styles(page)
             page_elements: list[Element] = []

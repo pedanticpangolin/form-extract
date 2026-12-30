@@ -18,7 +18,7 @@ from .coverage import compute_coverage
 from .ingest import IngestResult, check_file_size, ingest
 from .ingest.pdf_text import PdfBackendUnavailable
 from .layout import analyze, page_anchor_multiset, page_geometry_signature
-from .limits import IngestRefused, UnsupportedDocument
+from .limits import IngestFailed, IngestRefused, UnsupportedDocument, printable
 from .model import (
     CHECKBOX_MARK_FOLLOWS_OPTION,
     CHECKBOX_MARK_PRECEDES_OPTION,
@@ -60,6 +60,8 @@ _SAFE_MESSAGES = (IngestRefused, UnsupportedDocument, PdfBackendUnavailable)
 def _describe_failure(exc: Exception) -> str:
     """What a record may say about `exc`: parser and OS messages carry full
     paths and document strings, so for those only the class name is stored."""
+    if isinstance(exc, IngestFailed):
+        return exc.kind
     return str(exc) if isinstance(exc, _SAFE_MESSAGES) else type(exc).__name__
 
 
@@ -607,6 +609,8 @@ class Pipeline:
         self, path: str | Path, batch_id: str | None = None, *, force: bool = False
     ) -> InstanceRecord:
         path = Path(path)
+        if path.exists() and not path.is_file():
+            return self._refuse_unreadable(path, batch_id)
         chash = content_hash(path)
         idempotency_key = compute_cache_key(
             content_hash=chash,
@@ -647,10 +651,13 @@ class Pipeline:
         non_answer_ids: set[str] = set()
         source = SourceInfo(
             content_hash=chash,
-            original_filename=path.name,
+            original_filename=printable(path.name),
             mime=_MIME.get(path.suffix.lower(), ""),
             size=path.stat().st_size,
         )
+        known_gaps: list[str] = []
+        if source.original_filename != path.name:
+            known_gaps.append("the file name is not valid UTF-8 and was stored altered")
         fields = []
         calls: list[LLMCall] = []
         #: 0.6.1-C: the lines contract's dispositions, collected for the
@@ -675,6 +682,7 @@ class Pipeline:
 
         if ing is not None:
             elements = ing.elements
+            known_gaps.extend(ing.known_gaps)
             source.page_count = ing.page_count
             source.sheet_names = ing.sheet_names
             source.sheet_state = ing.sheet_state
@@ -788,9 +796,9 @@ class Pipeline:
                         )
                 except Exception as exc:  # noqa: BLE001
                     status = InstanceStatus.PARTIAL
-                    # An OSError names a path in the store.
-                    detail = type(exc).__name__ if isinstance(exc, OSError) else exc
-                    errors.append(f"resolution failed: {detail}")
+                    # The message may name a store path or repeat document text.
+                    _log.debug("resolution failed for %s", path, exc_info=True)
+                    errors.append(f"resolution failed: {type(exc).__name__}")
                 else:
                     for re_ in resolve_errors:
                         status = InstanceStatus.PARTIAL
@@ -873,7 +881,31 @@ class Pipeline:
             idempotency_key=idempotency_key,
             coverage=coverage,
             coverage_min_ratio=coverage_min_ratio,
+            known_gaps=known_gaps,
         )
         saved, _ = self.store.save_instance(record, overwrite=force)
         return saved
 
+    def _refuse_unreadable(self, path: Path, batch_id: str | None) -> InstanceRecord:
+        """A failed record for a directory, FIFO or device, which is not opened."""
+        error = "ingest failed: document refused: not a regular file"
+        mime = _MIME.get(path.suffix.lower(), "")
+        record = InstanceRecord(
+            instance_id=uuid.uuid4().hex,
+            schema_version=SCHEMA_VERSION,
+            pipeline_version=PIPELINE_VERSION,
+            run_id=uuid.uuid4().hex,
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            source=SourceInfo(
+                content_hash="",
+                original_filename=printable(path.name),
+                mime=mime,
+                size=0,
+                backend_reason=error,
+            ),
+            batch_id=batch_id,
+            status=InstanceStatus.FAILED,
+            errors=[error],
+        )
+        saved, _ = self.store.save_instance(record)
+        return saved

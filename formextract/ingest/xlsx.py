@@ -77,8 +77,26 @@ def _column_geometry(ws) -> tuple[Callable[[int], float], Callable[[int], float]
     return col_x0, col_x1
 
 
-def ingest_xlsx(path: str | Path) -> tuple[list[Element], list[str], dict[str, str]]:
-    preflight_xlsx(path)
+def _sheet_gaps(number: int, content, extracted: set) -> list[str]:
+    """Known gaps for one worksheet, by position: sheet names are document text."""
+    counts = (
+        (content.uncached_formulas, "formula cells with no stored value were not read"),
+        # openpyxl discards these; merged ranges are the way it happens.
+        (len(content.valued - extracted), "cells hidden by merged ranges were not read"),
+        (content.overwritten, "values were replaced by a later cell with the same reference"),
+        (content.comments, "cell comments were not read"),
+    )
+    gaps = [f"sheet {number}: {what}: {count}" for count, what in counts if count]
+    if content.header_footer:
+        gaps.append(f"sheet {number}: page header or footer text was not read")
+    return gaps
+
+
+def ingest_xlsx(
+    path: str | Path, gaps: list[str] | None = None
+) -> tuple[list[Element], list[str], dict[str, str]]:
+    """Read a workbook. What could not be carried is appended to `gaps`."""
+    contents = preflight_xlsx(path)
     wb = openpyxl.load_workbook(filename=str(path), data_only=True)
     elements: list[Element] = []
     text_chars = 0
@@ -102,6 +120,7 @@ def ingest_xlsx(path: str | Path) -> tuple[list[Element], list[str], dict[str, s
                 for c in range(min_col, max_col + 1):
                     if (r, c) != (min_row, min_col):
                         merged_members.add((r, c))
+        extracted: set[tuple[int, int]] = set()
         # Only the stored cells, row-major. ``iter_rows`` would create every
         # cell of the used rectangle (two cells can span 17 billion).
         for rc, cell in sorted(ws._cells.items()):
@@ -110,6 +129,7 @@ def ingest_xlsx(path: str | Path) -> tuple[list[Element], list[str], dict[str, s
             if cell.value is None:
                 continue
             text = str(cell.value)
+            extracted.add(rc)
             text_chars += len(text)
             limits.check(text_chars, limits.MAX_TEXT_CHARS, "characters of cell text")
             limits.check(len(elements) + 1, limits.MAX_ELEMENTS, "number of text elements")
@@ -136,5 +156,7 @@ def ingest_xlsx(path: str | Path) -> tuple[list[Element], list[str], dict[str, s
                     merged=merged,
                 )
             )
+        if gaps is not None:
+            gaps.extend(_sheet_gaps(sheet_index + 1, contents[sheet_index], extracted))
     wb.close()
     return elements, sheet_names, sheet_state

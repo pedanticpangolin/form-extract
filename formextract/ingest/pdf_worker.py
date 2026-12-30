@@ -3,7 +3,7 @@
 MuPDF can spend unbounded time and memory on a tiny file (nested Form XObjects)
 inside native code, where no in-process timeout can interrupt it. The parent
 runs this module with a wall-clock limit; the child caps its own memory on
-POSIX. The result comes back as JSON, never pickle.
+POSIX and Windows. The result comes back as JSON, never pickle.
 """
 from __future__ import annotations
 
@@ -35,7 +35,8 @@ _BOOTSTRAP = (
 def parse_pdf(path: str) -> dict:
     """Parse `path` in a child process.
 
-    Returns ``{"has_text_layer", "elements", "page_count", "parser_version"}``.
+    Returns ``{"has_text_layer", "elements", "page_count", "known_gaps",
+    "parser_version"}``.
     Raises IngestRefused for a limit or a dead parser, and re-raises the
     parser's own exception type otherwise.
     """
@@ -88,11 +89,83 @@ def _exception_type(name: str) -> type[Exception]:
 _OUT_OF_MEMORY = re.compile(r"(?:m|c|re)alloc \(.*failed|out of memory")
 
 
+def _cap_windows() -> bool:
+    """Put this process in a Job Object that limits its committed memory to what
+    it uses now plus ``limits.PDF_MEMORY_BYTES``. False if Windows refuses."""
+    import ctypes
+
+    handle, dword, size_t = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", dword),
+            ("MinimumWorkingSetSize", size_t),
+            ("MaximumWorkingSetSize", size_t),
+            ("ActiveProcessLimit", dword),
+            ("Affinity", size_t),
+            ("PriorityClass", dword),
+            ("SchedulingClass", dword),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", size_t),
+            ("JobMemoryLimit", size_t),
+            ("PeakProcessMemoryUsed", size_t),
+            ("PeakJobMemoryUsed", size_t),
+        ]
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", dword), ("PageFaultCount", dword)] + [
+            (name, size_t)
+            for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+            )
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Handles are pointer sized; ctypes would otherwise truncate them to int.
+    for function, result, arguments in (
+        (kernel32.CreateJobObjectW, handle, [handle, ctypes.c_wchar_p]),
+        (kernel32.SetInformationJobObject, ctypes.c_int, [handle, ctypes.c_int, handle, dword]),
+        (kernel32.AssignProcessToJobObject, ctypes.c_int, [handle, handle]),
+        (kernel32.GetCurrentProcess, handle, []),
+        (kernel32.K32GetProcessMemoryInfo, ctypes.c_int, [handle, handle, dword]),
+    ):
+        function.restype, function.argtypes = result, arguments
+
+    process = kernel32.GetCurrentProcess()
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    used = 0
+    if kernel32.K32GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+        used = counters.PagefileUsage
+    info = Extended()
+    info.BasicLimitInformation.LimitFlags = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    info.ProcessMemoryLimit = used + int(limits.PDF_MEMORY_BYTES)
+    # The handle is left open: the job lasts as long as this process.
+    job = kernel32.CreateJobObjectW(None, None)
+    return bool(
+        job
+        and kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)  # ExtendedLimitInformation
+        )
+        and kernel32.AssignProcessToJobObject(job, process)
+    )
+
+
 def _cap_resources() -> None:
     try:
         import resource
         import signal
-    except ImportError:  # Windows: the parent's timeout is the only bound.
+    except ImportError:  # Windows
+        if not _cap_windows():
+            print("formextract: the PDF memory limit could not be set", file=sys.stderr)
         return
     # Ends the child even if the parent is killed before it can.
     if hasattr(signal, "alarm"):
@@ -119,10 +192,11 @@ def _run(path: str) -> dict:
 
     fitz = pdf_text._fitz()
     _cap_resources()
-    with fitz.open(path) as doc:
+    with pdf_text.open_pdf(path) as doc:
         limits.check(doc.page_count, limits.MAX_PAGES, "number of pages")
     has_text_layer = pdf_text.probe_text_layer(path)
     elements, page_count = pdf_text.ingest_pdf_text(path) if has_text_layer else ([], None)
+    known_gaps = pdf_text.pdf_gaps(path) if has_text_layer else []
     # MuPDF can recover from a failed allocation and carry on with less text.
     warnings = fitz.TOOLS.mupdf_warnings().lower()
     if _OUT_OF_MEMORY.search(warnings):
@@ -131,6 +205,7 @@ def _run(path: str) -> dict:
         "has_text_layer": has_text_layer,
         "elements": [asdict(e) for e in elements],
         "page_count": page_count,
+        "known_gaps": known_gaps,
         "parser_version": fitz.__version__,
     }
 

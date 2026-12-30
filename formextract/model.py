@@ -36,7 +36,8 @@ from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 # button is now a check mark rather than the text "3", and a workbook with a
 # missing sheet part fails rather than losing the sheet, so cached "6" instances
 # of those files must not be served. The call cache keys on prompt text.
-PIPELINE_VERSION = "7"
+# Records now list `known_gaps`, so cached records without them must not be served.
+PIPELINE_VERSION = "8"
 
 #: 0.6.0-K1: the id of the `one_option_single` kind rule, recorded on a
 #: `Provenance` the rule re-derived and used as the cache-key token when the
@@ -544,6 +545,9 @@ class InstanceRecord:
     idempotency_key: str = ""
     coverage: list[TabCoverage] = field(default_factory=list)
     coverage_min_ratio: float | None = None
+    #: Content that is in the document and not in the record (see
+    #: ``IngestResult.known_gaps``). Written only when there is some.
+    known_gaps: list[str] = field(default_factory=list, metadata={"omit_if_empty": True})
 
 
 @dataclass
@@ -632,6 +636,8 @@ def _encode(obj: Any) -> Any:
             # field carried the flag before 0.6.0-K1, so every existing record
             # serialises exactly as it did and SCHEMA_VERSION stays "2".
             if f.metadata.get("omit_if_default") and value == f.default:
+                continue
+            if f.metadata.get("omit_if_empty") and not value:
                 continue
             out[f.name] = _encode(value)
         return out
