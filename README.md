@@ -139,6 +139,11 @@ Notes:
   the optional `[pdf]` extra; without it a `.pdf` raises `PdfBackendUnavailable`
   (and the eval harness skips PDF items with a reported reason). Scanned/
   image-only PDFs raise `NotImplementedError` at ingest (Phase 5 vision tier).
+- Oversized or incomplete inputs are refused whole, never truncated: the record
+  is `failed` with a `document refused: ...` error, and `ingest()` raises
+  `formextract.limits.IngestRefused`. The limits are in `formextract/limits.py`
+  (see `docs/input-robustness-fixes.md`). PDFs are parsed in a child process
+  with a time limit, which adds about 0.3 s per PDF.
 - Every LLM call is archived under the store root (`llm/`), and the resulting
   instance JSON is written to `<store>/instances/<instance_id>.json`.
 - Each resolved `Field` carries a content-derived `field_id` (stable for the
@@ -310,7 +315,7 @@ becomes `text`, or `bool` when the row holds a marker the layout classified. A
 field that already states an answer is left alone. Only a re-derived field's
 `provenance` gains `stated_control_type` (the model's kind) and `kind_rule`
 (`one_option_single`), so every other record serialises byte-identically;
-`SCHEMA_VERSION` stays `"2"`, `PIPELINE_VERSION` is `"6"`. Set `kind_rule=False`
+`SCHEMA_VERSION` stays `"2"`, `PIPELINE_VERSION` moved to `"6"` with it. Set `kind_rule=False`
 to leave the model's kind as stated (it still moves the instance cache key). A lone
 checkbox reads as `bool`, whether spelled with the unicode glyphs `□`/`☐` or
 with an ASCII box (`[ ]`, `[x]`, `( )`) at the start of a cell.

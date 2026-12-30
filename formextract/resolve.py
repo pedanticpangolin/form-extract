@@ -1581,7 +1581,14 @@ def author_drafts(
             return (
                 [],
                 [],
-                [ResolutionError(str(idx), chunk.key, f"chunk failed: {exc}")],
+                [
+                    ResolutionError(
+                        str(idx),
+                        chunk.key,
+                        # An OSError names a path in the store.
+                        f"chunk failed: {type(exc).__name__ if isinstance(exc, OSError) else exc}",
+                    )
+                ],
                 [],
             )
 

@@ -6,6 +6,26 @@ single schema version bump per output-changing release.
 
 ## 0.6.1 (unreleased)
 
+### Input robustness (`PIPELINE_VERSION` is now `"7"`)
+
+`SCHEMA_VERSION` stays `"2"` and no prompt changed. Limits, reasons and what is
+still open are in `docs/input-robustness-fixes.md`.
+
+- **Output change (H3).** A ticked PDF checkbox or selected radio button is now
+  the element `✔` (a mark), not the letters of its ZapfDingbats glyph (`3`). An
+  unticked one still adds nothing.
+- **Output change (H4).** A workbook that lists a sheet with no sheet part is
+  `failed`; before, the sheet was dropped and the record could be `complete`.
+- **Output change (M2).** An ingest failure from a parser or the OS is recorded
+  as `ingest failed: <ExceptionClass>`, without its message (which could hold a
+  full path or a string from the document).
+- **Refusals (H1, H2, M4).** New `formextract.limits`; over a limit the document
+  is refused whole (`IngestRefused`). PDFs are parsed in a child process that is
+  killed at 60 s and, on POSIX, capped in memory.
+- **Speed (H2, M1).** Only stored XLSX cells are visited, and layout analysis no
+  longer grows with the square of the number of rows. Its results are unchanged.
+
+
 **Read before you run it.** `PIPELINE_VERSION` is `"6"` (`SCHEMA_VERSION` stays
 `"2"`), so cached 0.6.0 instances are not served (the call cache keys on prompt
 text, which does not change, so cached calls still are). Three output changes:

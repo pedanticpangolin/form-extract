@@ -8,7 +8,9 @@ import openpyxl
 from openpyxl.cell.cell import MergedCell
 from openpyxl.utils import column_index_from_string
 
+from .. import limits
 from ..model import BBox, Element
+from .xlsx_preflight import preflight_xlsx
 
 
 def _argb_to_int(color) -> int | None:
@@ -76,8 +78,10 @@ def _column_geometry(ws) -> tuple[Callable[[int], float], Callable[[int], float]
 
 
 def ingest_xlsx(path: str | Path) -> tuple[list[Element], list[str], dict[str, str]]:
+    preflight_xlsx(path)
     wb = openpyxl.load_workbook(filename=str(path), data_only=True)
     elements: list[Element] = []
+    text_chars = 0
     sheet_names = list(wb.sheetnames)
     sheet_state = {
         ws.title: getattr(ws, "sheet_state", "visible") for ws in wb.worksheets
@@ -98,35 +102,39 @@ def ingest_xlsx(path: str | Path) -> tuple[list[Element], list[str], dict[str, s
                 for c in range(min_col, max_col + 1):
                     if (r, c) != (min_row, min_col):
                         merged_members.add((r, c))
-        for row in ws.iter_rows():
-            for cell in row:
-                rc = (cell.row, cell.column)
-                if isinstance(cell, MergedCell) or rc in merged_members:
-                    continue
-                if cell.value is None:
-                    continue
-                if rc in merged_anchors:
-                    min_col, min_row, max_col, max_row = merged_anchors[rc]
-                    x0, y0 = col_x0(min_col), min_row - 1
-                    x1, y1 = col_x1(max_col), max_row
-                    merged = True
-                else:
-                    x0, y0 = col_x0(cell.column), cell.row - 1
-                    x1, y1 = col_x1(cell.column), cell.row
-                    merged = False
-                font = cell.font
-                elements.append(
-                    Element(
-                        element_id=f"{ws.title}!{cell.row}:{cell.column}",
-                        text=str(cell.value),
-                        bbox=BBox(page=sheet_index, x0=x0, y0=y0, x1=x1, y1=y1),
-                        font=getattr(font, "name", None),
-                        size=float(font.sz) if getattr(font, "sz", None) else None,
-                        color=_argb_to_int(getattr(font, "color", None)),
-                        fill=_argb_to_int(getattr(cell.fill, "start_color", None)),
-                        sheet=ws.title,
-                        merged=merged,
-                    )
+        # Only the stored cells, row-major. ``iter_rows`` would create every
+        # cell of the used rectangle (two cells can span 17 billion).
+        for rc, cell in sorted(ws._cells.items()):
+            if isinstance(cell, MergedCell) or rc in merged_members:
+                continue
+            if cell.value is None:
+                continue
+            text = str(cell.value)
+            text_chars += len(text)
+            limits.check(text_chars, limits.MAX_TEXT_CHARS, "characters of cell text")
+            limits.check(len(elements) + 1, limits.MAX_ELEMENTS, "number of text elements")
+            if rc in merged_anchors:
+                min_col, min_row, max_col, max_row = merged_anchors[rc]
+                x0, y0 = col_x0(min_col), min_row - 1
+                x1, y1 = col_x1(max_col), max_row
+                merged = True
+            else:
+                x0, y0 = col_x0(cell.column), cell.row - 1
+                x1, y1 = col_x1(cell.column), cell.row
+                merged = False
+            font = cell.font
+            elements.append(
+                Element(
+                    element_id=f"{ws.title}!{cell.row}:{cell.column}",
+                    text=text,
+                    bbox=BBox(page=sheet_index, x0=x0, y0=y0, x1=x1, y1=y1),
+                    font=getattr(font, "name", None),
+                    size=float(font.sz) if getattr(font, "sz", None) else None,
+                    color=_argb_to_int(getattr(font, "color", None)),
+                    fill=_argb_to_int(getattr(cell.fill, "start_color", None)),
+                    sheet=ws.title,
+                    merged=merged,
                 )
+            )
     wb.close()
     return elements, sheet_names, sheet_state
