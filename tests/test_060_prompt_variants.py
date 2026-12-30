@@ -91,15 +91,15 @@ MAX_PROMPT_CHAR_RATIO = 1.60
 
 #: Two canned runs on the tiny workbook below, one record dump each, sha256 of
 #: the canonical dump (``_canonical_record_sha``): the json contract and the
-#: lines contract at ``base``. Both carry ``pipeline_version="7"`` (the
+#: lines contract at ``base``. Both carry ``pipeline_version="8"`` (the
 #: input-robustness fixes) and ``schema_version="2"``. The tiny workbook's only field is an
 #: undecided BETWEEN marker, so 0.6.1-A/B/D leave its ``answers`` and label
 #: alone. The json pin moved on ``pipeline_version`` alone: 0.6.1-C's two
 #: coverage members are ``omit_if_default`` and a json run omits them, so
 #: ``SCHEMA_VERSION`` stays ``"2"``. The lines pin also carries 0.6.1-C's one
 #: lines-only member, ``model_declined`` (proved by the PRE_K1 test below).
-JSON_RECORD_SHA256 = "6ab1a5c01de254ccb1a1fa29a32201eca0c36a992475cf00a6eb0239e0ea2e65"
-LINES_RECORD_SHA256 = "a146f5b12b9491a4a7b1bcb77d3db5d7ea22cdaedc68c73f922c95623f26a548"
+JSON_RECORD_SHA256 = "dc81ac3c286ceae739229188b1ae7f2cbf4839a14619c3aecb891ef75a1edd6b"
+LINES_RECORD_SHA256 = "ea8bf2a9fb28e2437a653728802448921a611283b266958ca4ac84a8dd6a367d"
 
 #: The pre-K1 (0.6.0-L1b) values of the two hashes above, when the dump's
 #: ``pipeline_version`` is substituted back to ``"4"`` (and, for the lines dump,
@@ -585,7 +585,7 @@ def test_the_json_contract_and_the_lines_base_path_are_byte_stable(tmp_path):
 def test_the_kind_rule_off_dump_matches_head_except_the_0_6_1_moves(tmp_path):
     """A3: with ``kind_rule=False`` the dump equals HEAD's but for 0.6.1's moves.
 
-    The rule-off record carries ``pipeline_version="7"`` (both contracts) and,
+    The rule-off record carries ``pipeline_version="8"`` (both contracts) and,
     on the lines contract, 0.6.1-C's ``model_declined`` member (a json dump never
     carries it: the two coverage members are ``omit_if_default`` and a json run
     omits them, so ``SCHEMA_VERSION`` stays ``"2"``). Substituting
@@ -608,7 +608,7 @@ def test_the_kind_rule_off_dump_matches_head_except_the_0_6_1_moves(tmp_path):
         record = Pipeline(Store(tmp_path / f"off-{name}"), _Client(text), config).run(
             path
         )
-        assert record.pipeline_version == PIPELINE_VERSION == "7"
+        assert record.pipeline_version == PIPELINE_VERSION == "8"
         assert record.schema_version == SCHEMA_VERSION == "2"
         dump = _canonical_dump(record)
         dump["pipeline_version"] = "4"
@@ -870,8 +870,9 @@ def test_the_prompt_version_is_not_bumped_by_a_variant():
     # run's fields); 0.6.1 bumps it to "6" (A/B/D change a default run's output).
     # SCHEMA_VERSION stays "2": part C's TabCoverage members are omit_if_default
     # and a json record omits them. The prompt itself is unchanged, so
-    # PROMPT_VERSION stays. The input-robustness fixes bump it to "7".
-    assert PIPELINE_VERSION == "7"
+    # PROMPT_VERSION stays. The input-robustness fixes bump it to "7", and recording
+    # known gaps to "8".
+    assert PIPELINE_VERSION == "8"
     assert SCHEMA_VERSION == "2"
     # the substance: the default variant's prompt, and therefore the default
     # instance key, is HEAD's byte for byte

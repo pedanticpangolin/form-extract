@@ -1,7 +1,8 @@
 # Input robustness fixes
 
 Fixes for `docs/input-robustness-review.md` (on branch `claude/input-robustness-review`).
-Fixed: H1, H2, H3, H4, M1, M2, M4. A document over a limit is refused whole; nothing is truncated.
+Fixed: H1, H2, H3, H4, M1, M2, M4, and on `claude/robustness-2` M3 and L1 to L4.
+A document over a limit is refused whole; nothing is truncated.
 
 ## Limits (`formextract/limits.py`)
 
@@ -19,7 +20,7 @@ They are module attributes, so a deployment with larger documents can raise one.
 | Sum of `<col>` spans | 2,000,000 | Over 100 sheets declaring all 16,384 columns |
 | PDF pages | 2,000 | Far beyond a form packet |
 | PDF parse time | 60 s | 400 dense pages took about 5 s of parsing |
-| PDF parser memory above start-up | 2 GiB | POSIX only |
+| PDF parser memory above start-up | 2 GiB | Linux and Windows (Windows untested) |
 | Text elements (cells or words) | 500,000 | About 750 pages of 660 words |
 | Characters of element text | 20,000,000 | 40 per element at the element limit; stops one long shared string repeating into the record |
 | Layout work (same-row pairings and marks) | 20,000,000 | 5,000 rows of 30 columns is about 4,350,000 |
@@ -36,8 +37,8 @@ extraction now runs in a child process (`formextract/ingest/pdf_worker.py`).
 - The result crosses a pipe as JSON, so a large PDF briefly exists twice in memory.
 - `sys.executable` must be a Python interpreter. A frozen or embedded application needs its own
   way to start the worker.
-- The memory cap needs `resource.RLIMIT_AS`: not on Windows, and not reliably on macOS. There only
-  the time limit holds.
+- The memory cap is `resource.RLIMIT_AS` on Linux and a Job Object on Windows (below). It is not
+  reliable on macOS, where only the time limit holds.
 - `ingest.pdf_text.ingest_pdf_text` and `probe_text_layer`, called directly, still run in-process
   and unbounded in time. `ingest()` and `Pipeline.run` use the child.
 
@@ -52,18 +53,59 @@ The child is bounded per document. Nothing limits how many run at once.
 - M2: the exception message is logged at `DEBUG` on the `formextract.pipeline` logger. That log
   does hold paths.
 
+## M3: known gaps
+
+Content that is not extracted is listed in `InstanceRecord.known_gaps`. A gap does not change
+`status`: a record can be `complete` and have gaps, so a caller that needs everything must check the
+list.
+
+| Input | Recorded |
+|-------|----------|
+| XLSX formula with no stored value | count per sheet |
+| Cells hidden by merged ranges, overlapping ones included | count per sheet |
+| Repeated cell reference | count of replaced values per sheet |
+| Cell comments; page header or footer | count; presence, per sheet |
+| PDF page with no words but an image or drawing | page numbers |
+| Image on a page that has words (logos too) | page numbers |
+| PDF that MuPDF had to repair, or reported errors on | one line; how much is lost is unknown |
+| No text at all | one line |
+
+None of this content is recovered. The PDF checks are a second pass over the document, inside the
+same time limit. A 400-page dense text PDF took 9.0 s, against 7.2 s before.
+
+## L1 to L4
+
+- L1: a directory, FIFO or device is a `failed` record with an empty `content_hash`, never opened.
+  A name that is not UTF-8 is stored with U+FFFD and noted in `known_gaps`.
+- L2: `ingest()` raises `IngestError` or a subclass. `PdfBackendUnavailable` (PyMuPDF not installed)
+  is still an `ImportError`, and calling `ingest_xlsx` or `ingest_pdf_text` directly is not wrapped.
+- L3: messages from `ingest()` and `resolution failed` are fixed text and class names.
+- L4: a PDF needs `%PDF-` in its first 1,024 bytes and MuPDF must open it as a PDF.
+
+## Windows memory limit
+
+`pdf_worker._cap_windows` uses `ctypes` to put the parser process in a Job Object with a per-process
+committed-memory limit (usage at start-up plus `PDF_MEMORY_BYTES`). If Windows refuses, the child
+writes a line to stderr and only the time limit holds.
+
+**Not run on Windows.** The tests use a stand-in `kernel32`: they check the calls, the values and
+the 144-byte structure size, not that Windows enforces anything. Untested: enforcement, how MuPDF
+fails when an allocation is refused there, nested jobs (containers, CI), a venv's `python.exe`
+launcher, and 32-bit Python.
+
 ## Still open
 
-- **M3**, all of it: uncached formulas, comments and headers, duplicate cell references,
-  overlapping merges, image-only pages, truncated PDFs, empty workbooks.
-- **L1 to L4**: non-UTF-8 file names, directories and FIFOs; no single error type from `ingest()`;
-  messages that echo document strings (less exposed since M2, not addressed elsewhere); format
-  chosen by suffix only.
+- Not checked for silent loss: XLSX text boxes, shapes, charts and chart sheets; PDF annotations
+  and form text fields. None is recorded as a gap.
 - XLSX loading is bounded by input size, not by a memory cap or a timeout. A workbook built to the
   part limits with junk styles reached about 750 MB; other parts were not all tried, so the true
   worst case is unknown.
 - A flattened form (no widgets) that draws its ticks with ZapfDingbats still reads as letters.
-- `resolution failed` and `chunk failed` / `transport failed` errors still carry the exception
-  message, except for `OSError` in the first two; an LLM client's message is stored as it is.
+- `chunk failed` / `transport failed` errors still carry the exception message; an LLM client's
+  message is stored as it is, and tab names appear in them.
+- `test_h1_parser_memory_is_capped` is unreliable: its 1 MiB allowance can be met from memory the
+  parser process has already mapped, so it fails on some runs (it did before these changes).
+- Under memory pressure MuPDF can fail with `FileDataError`, so the record says that and not
+  "memory limit". The record is still `failed`.
 - The LLM path was not timed beyond chunk projection and coverage on 8,000 rows.
 - `ingest/pdf_text.layout_view` still runs `pdftotext` with no timeout (no caller).

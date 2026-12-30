@@ -20,6 +20,7 @@ from .model import (
     from_json,
     to_json,
 )
+from .limits import printable
 
 
 def content_hash(path: str | Path) -> str:
@@ -99,14 +100,15 @@ class Store:
         index = _read_json(index_path, {})
         if chash in index:
             return RawArchiveRecord(**index[chash])
-        dest = self.raw_dir / f"{chash}{path.suffix.lower()}"
+        suffix = printable(path.suffix.lower())
+        dest = self.raw_dir / f"{chash}{suffix}"
         if not dest.exists():
             shutil.copy2(path, dest)
         record = RawArchiveRecord(
             content_hash=chash,
             size=path.stat().st_size,
-            mime=mime or path.suffix.lower().lstrip("."),
-            original_filename=path.name,
+            mime=mime or suffix.lstrip("."),
+            original_filename=printable(path.name),
             ingested_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             source_system=source_system,
             storage_ref=str(dest.relative_to(self.root)),

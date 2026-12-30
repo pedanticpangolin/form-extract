@@ -243,7 +243,7 @@ def test_pipeline_version_is_in_the_cache_key(tmp_path):
     # omit_if_default, so the record shape does not move and SCHEMA_VERSION
     # stays "2".
     # Input robustness: a ticked PDF checkbox is a mark; a missing sheet fails.
-    assert PIPELINE_VERSION == "7"
+    assert PIPELINE_VERSION == "8"
 
     base = dict(
         content_hash="abc123",

@@ -7,13 +7,31 @@ at the time of use and the PDF ones are passed on to the parser process.
 from __future__ import annotations
 
 
-class IngestRefused(ValueError):
+class IngestError(ValueError):
+    """The one error type ``ingest()`` raises. The message is fixed text,
+    numbers and class names only, so it is safe to store in a record."""
+
+
+class IngestRefused(IngestError):
     """A document was refused. The message is fixed text and numbers only (no
     path, no document content), so it is safe to store in a record."""
 
 
-class UnsupportedDocument(ValueError):
+class UnsupportedDocument(IngestError):
     """The file suffix names no supported format."""
+
+
+class IngestFailed(IngestError):
+    """A parser or the OS failed. ``kind`` is its exception class name; the
+    original exception, whose text may hold paths, is ``__cause__``."""
+
+    def __init__(self, kind: str):
+        super().__init__(f"could not read the document: {kind}")
+        self.kind = kind
+
+
+class NoTextLayer(IngestError, NotImplementedError):
+    """A PDF with no text layer; image ingestion is not implemented."""
 
 
 #: Size of the input file. Checked before it is read into the store.
@@ -50,6 +68,12 @@ MAX_ELEMENTS = 500_000
 MAX_TEXT_CHARS = 20_000_000
 #: Layout analysis: same-row element pairings plus mark tokens.
 MAX_LAYOUT_WORK = 20_000_000
+
+
+def printable(text: str) -> str:
+    """`text` with lone surrogates (from a file name that is not valid UTF-8)
+    replaced, so that it can be written out as UTF-8."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def check(value: int, limit: int, what: str) -> None:

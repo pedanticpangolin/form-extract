@@ -6,6 +6,24 @@ single schema version bump per output-changing release.
 
 ## 0.6.1 (unreleased)
 
+### Known gaps and typed refusals (`PIPELINE_VERSION` is now `"8"`)
+
+- **Records list what was not read.** New `InstanceRecord.known_gaps` (and
+  `IngestResult.known_gaps`): uncached formulas, cells hidden by merges,
+  duplicate cell references, comments, headers and footers, images and pages
+  without a text layer, damaged PDFs, documents with no text. Fixed text, counts
+  and sheet or page numbers only. It does not change `status`, and the key is
+  absent from a record with no gaps.
+- **One error type.** `ingest()` raises `limits.IngestError` (a `ValueError`) or
+  a subclass; parser and OS exceptions are the `__cause__`. Code that caught
+  `zipfile.BadZipFile`, `pymupdf.FileDataError` or `FileNotFoundError` from
+  `ingest()` must change.
+- **Refusals.** A directory, FIFO or device is a `failed` record instead of an
+  exception or a hang; a `.pdf` that is not a PDF is refused. A file name that is
+  not UTF-8 no longer raises.
+- `resolution failed:` records the exception class only.
+- The PDF parser's memory is capped on Windows too (not tested on Windows).
+
 ### Input robustness (`PIPELINE_VERSION` is now `"7"`)
 
 `SCHEMA_VERSION` stays `"2"` and no prompt changed. Limits, reasons and what is
