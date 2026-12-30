@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import logging
 import re
 import time
 import uuid
@@ -14,8 +15,10 @@ from typing import Any
 from openpyxl.utils import column_index_from_string
 
 from .coverage import compute_coverage
-from .ingest import IngestResult, ingest
+from .ingest import IngestResult, check_file_size, ingest
+from .ingest.pdf_text import PdfBackendUnavailable
 from .layout import analyze, page_anchor_multiset, page_geometry_signature
+from .limits import IngestRefused, UnsupportedDocument
 from .model import (
     CHECKBOX_MARK_FOLLOWS_OPTION,
     CHECKBOX_MARK_PRECEDES_OPTION,
@@ -47,6 +50,17 @@ from .schema import SCHEMA_VERSION, normalize_label
 from .store import Store, canonical_json, content_hash
 
 _MIME = {".xlsx": "xlsx", ".pdf": "pdf"}
+
+_log = logging.getLogger(__name__)
+
+#: Exceptions whose text is written by this package and holds no path.
+_SAFE_MESSAGES = (IngestRefused, UnsupportedDocument, PdfBackendUnavailable)
+
+
+def _describe_failure(exc: Exception) -> str:
+    """What a record may say about `exc`: parser and OS messages carry full
+    paths and document strings, so for those only the class name is stored."""
+    return str(exc) if isinstance(exc, _SAFE_MESSAGES) else type(exc).__name__
 
 
 def _valid_column_letters(column: str) -> bool:
@@ -616,7 +630,13 @@ class Pipeline:
             if existing is not None:
                 return existing
 
-        self.store.archive_raw(path, mime=_MIME.get(path.suffix.lower(), ""))
+        refusal: IngestRefused | None = None
+        try:
+            check_file_size(path)
+        except IngestRefused as exc:
+            refusal = exc  # too large to copy into the store
+        else:
+            self.store.archive_raw(path, mime=_MIME.get(path.suffix.lower(), ""))
         errors: list[str] = []
         status = InstanceStatus.COMPLETE
         elements = []
@@ -638,6 +658,8 @@ class Pipeline:
         dispositions: list | None = None
 
         try:
+            if refusal is not None:
+                raise refusal
             ing = ingest(path)
         except NotImplementedError as exc:
             source.backend_reason = str(exc)
@@ -645,9 +667,10 @@ class Pipeline:
             errors.append(str(exc))
             ing = None
         except Exception as exc:  # noqa: BLE001
-            source.backend_reason = f"ingest failed: {exc}"
+            _log.debug("ingest failed for %s", path, exc_info=True)
+            source.backend_reason = f"ingest failed: {_describe_failure(exc)}"
             status = InstanceStatus.FAILED
-            errors.append(f"ingest failed: {exc}")
+            errors.append(source.backend_reason)
             ing = None
 
         if ing is not None:
@@ -685,7 +708,13 @@ class Pipeline:
             non_answer_ids = _resolve_non_answer_element_ids(
                 elements, self.config.non_answer_columns
             )
-            layout = analyze(elements, non_answer_element_ids=non_answer_ids)
+            try:
+                layout = analyze(elements, non_answer_element_ids=non_answer_ids)
+            except IngestRefused as exc:
+                status = InstanceStatus.FAILED
+                errors.append(f"layout failed: {exc}")
+                elements = []
+        if layout is not None:
             elements_by_id = {e.element_id: e for e in elements}
             if self.llm_client is not None:
                 if self.config.output_contract == "lines":
@@ -759,7 +788,9 @@ class Pipeline:
                         )
                 except Exception as exc:  # noqa: BLE001
                     status = InstanceStatus.PARTIAL
-                    errors.append(f"resolution failed: {exc}")
+                    # An OSError names a path in the store.
+                    detail = type(exc).__name__ if isinstance(exc, OSError) else exc
+                    errors.append(f"resolution failed: {detail}")
                 else:
                     for re_ in resolve_errors:
                         status = InstanceStatus.PARTIAL

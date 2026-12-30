@@ -6,8 +6,10 @@ import hashlib
 import json
 import re
 import statistics
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
+from . import limits
 from .model import (
     BBox,
     CandidateHypothesis,
@@ -83,6 +85,81 @@ def _median(values: list[float], default: float = 1.0) -> float:
     return statistics.median(values) if values else default
 
 
+class _Work:
+    """Running total of the pairings analysis makes, which grow with the square
+    of a row's width; refused past ``limits.MAX_LAYOUT_WORK``."""
+
+    def __init__(self) -> None:
+        self.total = 0
+
+    def add(self, amount: int) -> None:
+        self.total += amount
+        limits.check(self.total, limits.MAX_LAYOUT_WORK, "layout analysis work (very wide rows)")
+
+
+class _RowIndex:
+    """Bands looked up by vertical centre, returned in (column, index) order."""
+
+    def __init__(self, bands: dict[int, list[_Band]]) -> None:
+        self.boxes: list[tuple[_Band, BBox]] = [
+            (band, band.bbox) for col in sorted(bands) for band in bands[col]
+        ]
+        order = sorted(range(len(self.boxes)), key=lambda i: self.boxes[i][1].center_y)
+        self._order = order
+        self._centers = [self.boxes[i][1].center_y for i in order]
+
+    def near(self, cy: float, tol: float) -> list[tuple[_Band, BBox]]:
+        """Every band with ``abs(centre - cy) <= tol``."""
+        slack = tol + 1e-6 * (1.0 + abs(cy))
+        lo = bisect_left(self._centers, cy - slack)
+        hi = bisect_right(self._centers, cy + slack)
+        return [
+            self.boxes[i]
+            for i in sorted(self._order[lo:hi])
+            if abs(self.boxes[i][1].center_y - cy) <= tol
+        ]
+
+
+def _first_overlaps(by_x: list[Element]) -> list[float]:
+    """For each element (sorted by x0), the gap to the first later element that
+    starts right of it and overlaps it vertically.
+
+    A min/max tree over the y ranges skips stretches that cannot overlap, so a
+    sheet with one cell per row does not cost the square of its size.
+    """
+    n = len(by_x)
+    x0s = [e.bbox.x0 for e in by_x]
+    size = 1
+    while size < n:
+        size *= 2
+    low = [float("inf")] * (2 * size)
+    high = [float("-inf")] * (2 * size)
+    for i, e in enumerate(by_x):
+        low[size + i], high[size + i] = e.bbox.y0, e.bbox.y1
+    for node in range(size - 1, 0, -1):
+        low[node] = min(low[2 * node], low[2 * node + 1])
+        high[node] = max(high[2 * node], high[2 * node + 1])
+
+    gaps: list[float] = []
+    for i, a in enumerate(by_x):
+        box = a.bbox
+        start = max(i + 1, bisect_right(x0s, box.x1))
+        if start >= n:
+            continue
+        stack = [(1, 0, size)]
+        while stack:
+            node, lo, hi = stack.pop()
+            if hi <= start or low[node] > box.y1 or high[node] < box.y0:
+                continue
+            if hi - lo == 1:
+                gaps.append(x0s[lo] - box.x1)
+                break
+            mid = (lo + hi) // 2
+            stack.append((2 * node + 1, mid, hi))
+            stack.append((2 * node, lo, mid))
+    return gaps
+
+
 def _median_inline_gap(elements: list[Element]) -> float:
     """Median horizontal gap between vertically-overlapping adjacent elements.
 
@@ -92,12 +169,7 @@ def _median_inline_gap(elements: list[Element]) -> float:
     if not elements:
         return 0.0
     by_x = sorted(elements, key=lambda e: (e.bbox.x0, e.bbox.x1))
-    inline_gaps: list[float] = []
-    for i, a in enumerate(by_x):
-        for b in by_x[i + 1 :]:
-            if b.bbox.x0 > a.bbox.x1 and a.bbox.overlaps_vertically(b.bbox):
-                inline_gaps.append(b.bbox.x0 - a.bbox.x1)
-                break
+    inline_gaps = _first_overlaps(by_x)
     return _median(sorted(inline_gaps)[: max(1, len(inline_gaps) // 2)], default=0.0)
 
 
@@ -120,17 +192,18 @@ def _make_bands(elements: list[Element], columns: list[tuple[float, float]]) -> 
     heights = [e.bbox.height for e in elements if e.bbox.height > 0]
     tol_y = max(0.6 * _median(heights, default=1.0), 1e-6)
     assigned: dict[int, list[Element]] = {i: [] for i in range(len(columns))}
+    # `columns` are disjoint runs in x order, so only the run starting at or
+    # before the centre can contain it, and only its two neighbours be nearest.
+    starts = [x0 for x0, _ in columns]
     for e in elements:
         cx = e.bbox.center_x
-        target = None
-        for i, (x0, x1) in enumerate(columns):
-            if x0 <= cx <= x1:
-                target = i
-                break
-        if target is None:
+        i = bisect_right(starts, cx) - 1
+        if i >= 0 and cx <= columns[i][1]:
+            target = i
+        else:
             target = min(
-                range(len(columns)),
-                key=lambda i: min(abs(cx - columns[i][0]), abs(cx - columns[i][1])),
+                (j for j in (i, i + 1) if 0 <= j < len(columns)),
+                key=lambda j: min(abs(cx - columns[j][0]), abs(cx - columns[j][1])),
             )
         assigned[target].append(e)
     bands: dict[int, list[_Band]] = {}
@@ -175,7 +248,8 @@ def _band_type(
 
 
 def _content_region_id(
-    page: int, col: int, rtype: RegionType, first_norm: str, used: set[str]
+    page: int, col: int, rtype: RegionType, first_norm: str, used: set[str],
+    next_suffix: dict[str, int] | None = None,
 ) -> str:
     """Content-derived region id: `p{page}:c{col}:{type}:{first_anchor_norm}`,
     with a numeric disambiguator only on collision. The first band of a region
@@ -183,11 +257,14 @@ def _content_region_id(
     and independent of tab names."""
     stem = f"p{page}:c{col}:{rtype.value}:{first_norm.replace(' ', '_') or 'empty'}"
     candidate = stem
-    n = 2
+    # Ids are never removed, so suffixes already tried for this stem stay taken.
+    n = next_suffix.get(stem, 2) if next_suffix is not None else 2
     while candidate in used:
         candidate = f"{stem}:{n}"
         n += 1
     used.add(candidate)
+    if next_suffix is not None and candidate != stem:
+        next_suffix[stem] = n
     return candidate
 
 
@@ -197,6 +274,7 @@ def _make_regions(
 ) -> tuple[list[Region], dict[int, list[RegionType]]]:
     regions: list[Region] = []
     band_types: dict[int, list[RegionType]] = {}
+    next_suffix: dict[str, int] = {}
     for col in sorted(bands):
         types = [_band_type(b, y_min, y_max, page_median_size) for b in bands[col]]
         band_types[col] = types
@@ -214,7 +292,7 @@ def _make_regions(
             regions.append(
                 Region(
                     region_id=_content_region_id(
-                        page, col, types[start], first_norm, used_ids
+                        page, col, types[start], first_norm, used_ids, next_suffix
                     ),
                     type=types[start],
                     bbox=bbox,
@@ -227,12 +305,13 @@ def _make_regions(
     return regions, band_types
 
 
-def _classify_glyphs(elements: list[Element], page: int) -> list[Glyph]:
+def _classify_glyphs(elements: list[Element], page: int, work: _Work) -> list[Glyph]:
     glyphs: list[Glyph] = []
     for e in elements:
         for token in e.text.split():
             kind = _MARKS.get(token)
             if kind is not None:
+                work.add(1)
                 glyphs.append(Glyph(element_id=e.element_id, kind=kind, bbox=e.bbox))
     return glyphs
 
@@ -286,6 +365,7 @@ def _classify_markers(
     grouping_window_x: float,
     non_answer_ids: set[str],
     anchor_column: int | None,
+    work: _Work,
 ) -> list[MarkerClassification]:
     """Classify every marker in a FIELD_ROW band from geometry alone.
 
@@ -308,13 +388,12 @@ def _classify_markers(
     """
     element_by_id: dict[str, Element] = {}
     band_of_element: dict[str, _Band] = {}
-    all_bands: list[_Band] = []
     for col, col_bands in bands.items():
         for band in col_bands:
             for e in band.elements:
                 element_by_id[e.element_id] = e
                 band_of_element[e.element_id] = band
-            all_bands.append(band)
+    rows = _RowIndex(bands)
 
     out: list[MarkerClassification] = []
     for g in glyphs:
@@ -325,10 +404,14 @@ def _classify_markers(
         if marker_band is None or band_types[marker_band.column][marker_band.index] is not RegionType.FIELD_ROW:
             continue
 
+        row = rows.near(marker.bbox.center_y, tol_y)
+        # The mark's own band is re-read for every mark in it.
+        work.add(len(row) + len(marker_band.elements) + len(marker.text) // 32)
+
         label_element_ids: set[str] = set()
         if anchor_column is not None:
-            for band in bands.get(anchor_column, []):
-                if band.elements and abs(band.bbox.center_y - marker.bbox.center_y) <= tol_y:
+            for band, _box in row:
+                if band.column == anchor_column and band.elements:
                     label_element_ids.add(band.elements[0].element_id)
                     break
 
@@ -378,12 +461,10 @@ def _classify_markers(
             else:
                 right_ids.append(ordered[0].element_id)
 
-        for band in all_bands:
+        for band, box in row:
             if band is marker_band or band.column == anchor_column:
                 continue
-            if abs(band.bbox.center_y - marker.bbox.center_y) > tol_y:
-                continue
-            dx = band.bbox.center_x - marker.bbox.center_x
+            dx = box.center_x - marker.bbox.center_x
             if abs(dx) > grouping_window_x:
                 continue
             if not _band_is_option_candidate(band, non_answer_ids):
@@ -422,7 +503,7 @@ def _classify_markers(
 
 
 def _control_guesses(
-    value_elements: list[Element], glyphs: list[Glyph]
+    value_elements: list[Element], glyphs: list
 ) -> list[ControlType]:
     tokens: list[str] = []
     glyph_leading = False
@@ -455,6 +536,7 @@ def _make_hypotheses(
     regions: list[Region],
     glyphs: list[Glyph],
     tol_y: float,
+    work: _Work,
 ) -> list[CandidateHypothesis]:
     glyph_elements = {g.element_id for g in glyphs}
     region_of_band: dict[tuple[int, int], Region] = {}
@@ -463,22 +545,21 @@ def _make_hypotheses(
             region_of_band[(region.column, band_id)] = region
     hypotheses: list[CandidateHypothesis] = []
     counter = 0
+    rows = _RowIndex(bands)
     for col in sorted(bands):
         for band in bands[col]:
             if band_types[col][band.index] is not RegionType.FIELD_ROW:
                 continue
             value_elements: list[Element] = []
-            for other_col in sorted(bands):
-                if other_col == col:
+            box = band.bbox
+            for other, other_box in rows.near(box.center_y, tol_y):
+                if other.column == col:
                     continue
-                for other in bands[other_col]:
-                    same_row = (
-                        abs(band.bbox.center_y - other.bbox.center_y) <= tol_y
-                        and other.bbox.height <= _VALUE_HEIGHT_FACTOR * band.bbox.height
-                    )
-                    if same_row:
-                        value_elements.extend(other.elements)
-            value_glyphs = [g for g in glyphs if g.element_id in {e.element_id for e in value_elements}]
+                if other_box.height <= _VALUE_HEIGHT_FACTOR * box.height:
+                    work.add(len(other.elements))
+                    value_elements.extend(other.elements)
+            # Only whether the row holds a mark matters to the guess.
+            value_glyphs = [e for e in value_elements if e.element_id in glyph_elements]
             region = region_of_band.get((col, band.index))
             guesses = _control_guesses(value_elements, value_glyphs)
             hypotheses.append(
@@ -615,6 +696,7 @@ def analyze(
     columns: dict[int, list[int]] = {}
     bands_out: dict[int, list[list[str]]] = {}
     used_ids: set[str] = set()
+    work = _Work()
 
     for page in sorted(by_page):
         page_elements = by_page[page]
@@ -631,8 +713,8 @@ def analyze(
         )
         heights = [e.bbox.height for e in page_elements if e.bbox.height > 0]
         tol_y = max(0.6 * _median(heights, default=1.0), 1e-6)
-        glyphs = _classify_glyphs(page_elements, page)
-        hypotheses = _make_hypotheses(bands, band_types, regions, glyphs, tol_y)
+        glyphs = _classify_glyphs(page_elements, page, work)
+        hypotheses = _make_hypotheses(bands, band_types, regions, glyphs, tol_y, work)
         anchors = _make_anchors(bands, band_types, regions, page)
 
         col_widths = [x1 - x0 for x0, x1 in page_columns]
@@ -648,6 +730,7 @@ def analyze(
             grouping_window_x,
             non_answer_ids,
             anchor_column,
+            work,
         )
 
         all_regions.extend(regions)

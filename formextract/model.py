@@ -32,7 +32,11 @@ from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 # rather than emitted silently empty (B). Both change default output, so cached
 # 0.6.0 instances must not be served. The call cache keys on prompt text, which
 # does not change, so cached calls are still served.
-PIPELINE_VERSION = "6"
+# The input-robustness fixes move this to "7": a ticked PDF checkbox or radio
+# button is now a check mark rather than the text "3", and a workbook with a
+# missing sheet part fails rather than losing the sheet, so cached "6" instances
+# of those files must not be served. The call cache keys on prompt text.
+PIPELINE_VERSION = "7"
 
 #: 0.6.0-K1: the id of the `one_option_single` kind rule, recorded on a
 #: `Provenance` the rule re-derived and used as the cache-key token when the
